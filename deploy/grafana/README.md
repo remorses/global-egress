@@ -75,7 +75,7 @@ Prometheus renames the collector's copy to `exported_instance` and table joins b
 
 The service exposes its detailed request and tunnel metrics as Prometheus text,
 while the collector still translates the existing JSON inventory endpoints. See
-[`../collector/global-egress-collector`](../collector/global-egress-collector).
+[`../collector/collector.ts`](../collector/collector.ts).
 
 ```text
 global-egress-collector  (60 s loop, read-only GETs against the control API)
@@ -83,15 +83,20 @@ global-egress-collector  (60 s loop, read-only GETs against the control API)
 node_exporter --collector.textfile.directory=/var/lib/node_exporter/textfile_collector
 ```
 
-Point it at the control API through the environment, not by editing the script —
-otherwise every deployment carries a private diff:
+Point it at the control API through the environment, not by editing the source.
+This keeps private settings out of the deployment artifact:
 
 ```sh
-install -m 0755 deploy/collector/global-egress-collector /usr/local/bin/
+# Build for the Alpine host, then transfer this artifact to it.
+bun deploy/collector/build-collector.ts bun-linux-x64-musl dist/global-egress-collector
+install -m 0755 dist/global-egress-collector /usr/local/bin/
 install -m 0755 deploy/collector/global-egress-metrics.openrc /etc/init.d/global-egress-metrics
 install -m 0644 deploy/collector/global-egress-metrics.confd /etc/conf.d/global-egress-metrics
 # then edit CONTROL in /etc/conf.d/global-egress-metrics
 ```
+
+Only the build machine needs Bun. OpenRC starts the compiled executable directly.
+Use `bun test deploy/collector/collector.test.ts` for the collector regressions.
 
 Series it produces:
 

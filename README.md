@@ -561,7 +561,11 @@ The service speaks JSON, so a small collector translates `/v1/stats` and
 `/v1/entries` into Prometheus text and node_exporter serves it.
 
 ```sh
-install -m 0755 deploy/collector/global-egress-collector /usr/local/bin/
+# On the build machine. Select the target matching the deployment host.
+bun deploy/collector/build-collector.ts bun-linux-x64-musl dist/global-egress-collector
+bun test deploy/collector/collector.test.ts
+# On the Alpine deployment host, after transferring the compiled artifact.
+install -m 0755 dist/global-egress-collector /usr/local/bin/
 install -m 0644 deploy/collector/global-egress-metrics.openrc /etc/init.d/global-egress-metrics
 install -m 0600 deploy/collector/global-egress-metrics.confd /etc/conf.d/global-egress-metrics
 install -m 0644 deploy/grafana/global-egress.json \
@@ -570,9 +574,10 @@ install -m 0644 deploy/grafana/global-egress.json \
 
 When `access.control_token_file` is configured, set `CONTROL_TOKEN_FILE` in
 `/etc/conf.d/global-egress-metrics` to the same protected file. The collector
-passes that bearer through a mode-0600 temporary curl config, so the token never
-appears in process arguments, logs, or Prometheus output. Leave the variable
-empty for a tokenless control API.
+reads the bearer into memory and sends it only in HTTP headers. It never puts the
+token in process arguments, logs, or Prometheus output. Leave the variable empty
+for a tokenless control API. The compiled collector needs the target system's
+standard libraries, not an installed Bun interpreter.
 
 The shipped dashboard (**UID `global-egress`**, 12 panels) covers entry tunnel state,
 request and failure rates, exit inventory coverage, sticky sessions and unique

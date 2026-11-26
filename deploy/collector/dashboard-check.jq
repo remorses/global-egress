@@ -1,0 +1,55 @@
+.version == 20
+and (.panels | length) == 27
+and ([.panels[] | select(.type == "row") | .title] == [
+  "Overview", "Traffic & routing", "Distribution & inventory", "Workload & host"
+])
+and ([.panels[] | select(.id >= 1 and .id <= 5) | .title] == [
+  "Status", "Success rate", "p95 setup latency", "Entry health", "Connections"
+])
+and ([.panels[] | select(.id >= 1 and .id <= 5) | .gridPos] == [
+  {"h":5,"w":8,"x":0,"y":1}, {"h":5,"w":8,"x":8,"y":1},
+  {"h":5,"w":8,"x":16,"y":1}, {"h":5,"w":8,"x":0,"y":6},
+  {"h":5,"w":8,"x":8,"y":6}
+])
+and (.panels[] | select(.id == 40) | .title == "Tunnel budget" and .gridPos == {"h":5,"w":8,"x":16,"y":6})
+and ([.panels[] | select(.type == "row") | .gridPos.y] == [0, 11, 33, 49])
+and (.panels[] | select(.id == 2) | .targets[0].expr | contains("global_egress_request_results_total"))
+and (.panels[] | select(.id == 2) | .targets[0].expr | contains("increase(") | not)
+and (.panels[] | select(.id == 2) | .fieldConfig.defaults.thresholds.steps[1].value == 90)
+and (.panels[] | select(.id == 2) | .fieldConfig.defaults.thresholds.steps[2].value == 99)
+and (.panels[] | select(.id == 1) | .targets[0].expr | contains("global_egress_request_results_total"))
+and (.panels[] | select(.id == 1) | .targets[0].expr | contains("increase(") | not)
+and (.panels[] | select(.id == 1) | .targets[0].expr | contains("rate(") | not)
+and (.panels[] | select(.id == 1) | .targets[0].expr | contains("< bool 90"))
+and (.panels[] | select(.id == 1) | .targets[0].expr | contains("> bool 2.5"))
+and (.panels[] | select(.id == 1) | .description | contains("90%"))
+and (.panels[] | select(.id == 1) | .description | contains("process-lifetime"))
+and (.panels[] | select(.id == 1) | .description | contains("2.5 seconds"))
+and (.panels[] | select(.id == 1) | .fieldConfig.defaults.mappings[2].options["2"].text == "DEGRADED")
+and (.panels[] | select(.id == 3) | .targets[0].expr | contains("global_egress_request_duration_seconds_bucket"))
+and (.panels[] | select(.id == 3) | .targets[0].expr | contains("rate(") | not)
+and (.panels[] | select(.id == 3) | .fieldConfig.defaults.thresholds.steps[-1].value == 2.5)
+and (.panels[] | select(.id == 6) | .type == "state-timeline")
+and (.panels[] | select(.id == 6) | .targets[0].legendFormat == "{{entry}}")
+and (.panels[] | select(.id == 6) | .targets[0].expr | contains("entry=~\".*[A-Za-z0-9].*\""))
+and ([.panels[] | select(.id == 22) | .targets[].expr] | all(contains("entry=~\".*[A-Za-z0-9].*\"")))
+and (.panels[] | select(.id == 8) | .type == "bargauge")
+and (.panels[] | select(.id == 12) | .type == "state-timeline")
+and ([.panels[] | select(.id == 12) | .targets[].legendFormat] == ["node scrape", "control API"])
+and (.panels[] | select(.id == 23) | .type == "bargauge")
+and (.panels[] | select(.id == 23) | .targets[0].expr == "topk(8, sum by (country) (global_egress_selected_country_total{job=\"$job\"}))")
+and (.panels[] | select(.id == 42) | .targets[0].expr | contains("global_egress_requested_country_total"))
+and (.panels[] | select(.id == 43) | .targets[0].expr | contains("global_egress_country_fallback_total"))
+and (.panels[] | select(.id == 43) | .targets[0].expr | contains("or vector(0)"))
+and (.panels[] | select(.id == 43) | .targets[0].expr | contains("country!~\"any|multiple\""))
+and (.panels[] | select(.id == 44) | .targets[0].expr | contains("global_egress_request_results_total"))
+and (.panels[] | select(.id == 45) | .targets[0].expr | contains("global_egress_request_duration_seconds_bucket"))
+and (.panels[] | select(.id == 45) | .targets[0].expr | contains("rate(") | not)
+and (.panels[] | select(.id == 45) | .fieldConfig.defaults.color.mode == "thresholds")
+and (.panels[] | select(.id == 45) | .fieldConfig.defaults.thresholds.steps[-1].value == 2.5)
+and (.panels[] | select(.id == 47) | .targets[0].expr | contains("global_egress_tunnel_open_duration_seconds_bucket"))
+and (.panels[] | select(.id == 47) | .targets[0].expr | contains("rate(") | not)
+and (.panels[] | select(.id == 46) | .title == "Memory usage")
+and (.panels[] | select(.id == 9) | .title == "Session state")
+and (.panels[] | select(.id == 10) | .title == "CPU usage")
+and (.panels[] | select(.id == 11) | .title == "Network I/O")
