@@ -184,7 +184,7 @@ curl --socks5-hostname egress.example.internal:1080 https://api.example.com/
 SOCKS5 **UDP ASSOCIATE** requires a configured `access.password` and authenticated
 TCP control connection. One pool lease pins the exit and entry for the association.
 WireGuard sends UDP inside its userspace netstack. SOCKS-backed slots must accept
-upstream UDP ASSOCIATE. Refusal fails closed, without entry-exit or direct fallback.
+upstream UDP ASSOCIATE. Refusal fails closed. There is no per-datagram fallback.
 Local tests do not establish live provider UDP compatibility.
 
 The UDP source must match the TCP peer IP and requested port. Port zero pins the
@@ -196,7 +196,8 @@ headers are dropped. The SOCKS listener accepts at most 256 concurrent TCP clien
 Pool client limits also count UDP associations.
 
 Destination guards apply to every packet. Names resolve inside WireGuard or at the
-selected SOCKS exit, never through a host-DNS fallback. UDP relay replies must contain
+selected SOCKS exit. They use the host resolver only after `-direct-fallback` has
+latched, and then for every new connection, not for one datagram. UDP relay replies must contain
 IP literals. For an external SOCKS provider, a different public relay address is
 allowed. A private relay address is allowed only when it equals the connected proxy peer.
 
@@ -204,6 +205,29 @@ Mullvad relay-SOCKS mode accepts provider-internal relay addresses from `BND.ADD
 Those datagrams travel inside the entry WireGuard tunnel, not through a host UDP socket.
 External SOCKS mode instead connects to its configured provider and UDP relay from the
 host. It does not add a WireGuard tunnel or encrypt that SOCKS transport automatically.
+
+### Direct internet fallback
+
+`-direct-fallback` is off unless the operator passes it. After the VPN exit path
+itself fails, the process sends **new** TCP and UDP connections from this host's
+normal internet and stays there until restart. The public IP is then the host
+IP, not the VPN exit. DNS uses the host resolver. In-flight VPN connections
+finish on the VPN. A connection does not split across both paths.
+
+Auth failures, missing policy, safety budgets, destination refusal, and private,
+loopback, or metadata addresses still fail. A name with any private answer is
+refused whole. Hosted fleet mode rejects the flag: `-owner-stdin` stays
+fail-closed, so a tenant phone cannot leave from the host internet.
+
+```sh
+global-egress serve -config /path/to/config.toml -direct-fallback
+```
+
+An exit-path failure is reported once per transport, including when the flag is
+off and the request stays fail-closed. Set `STRADA_PROJECT_ID` and
+`STRADA_TOKEN` to send that report. The record has a reason and transport, not
+destinations, keys, or account numbers. Ingest does not by itself send an email
+or webhook.
 
 ### Parent-owned service
 

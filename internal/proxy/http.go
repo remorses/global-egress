@@ -235,13 +235,19 @@ func (s *HTTPServer) handleForward(w http.ResponseWriter, r *http.Request, pol p
 	}
 
 	started := time.Now()
-	lease, err := s.deps.Pool.Acquire(r.Context(), pol, host)
-	if err != nil {
-		s.deps.observeRequestPhase(
-			pol, nil, requestResult(err), pool.TimeoutPhaseAcquire, time.Since(started))
-		log.Warn("acquire failed", policyLogAttr(pol), errorTypeAttr(err))
-		http.Error(w, "egress unavailable", statusCodeFor(err))
-		return
+	var lease *pool.Lease
+	if !s.deps.Route.UseDirect() {
+		var err error
+		lease, err = s.deps.Pool.Acquire(r.Context(), pol, host)
+		if err != nil {
+			if !exitPathError(err, nil) || !s.deps.useDirectAfter("tcp") {
+				s.deps.observeRequestPhase(
+					pol, nil, requestResult(err), pool.TimeoutPhaseAcquire, time.Since(started))
+				log.Warn("acquire failed", policyLogAttr(pol), errorTypeAttr(err))
+				http.Error(w, "egress unavailable", statusCodeFor(err))
+				return
+			}
+		}
 	}
 	defer lease.Release()
 
@@ -249,8 +255,14 @@ func (s *HTTPServer) handleForward(w http.ResponseWriter, r *http.Request, pol p
 	// would silently pin later requests to an earlier slot.
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			if s.deps.Route.UseDirect() {
+				return s.deps.directFunc()(ctx, network, address)
+			}
 			conn, err := lease.DialContext(ctx, network, address)
 			if err != nil {
+				if exitPathError(err, lease) && s.deps.useDirectAfter("tcp") {
+					return s.deps.directFunc()(ctx, network, address)
+				}
 				return nil, err
 			}
 			if !lease.Chained {

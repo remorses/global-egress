@@ -54,6 +54,15 @@ type Deps struct {
 	DialAttempts int
 	// IdleTimeout closes relayed connections after inactivity. Zero disables it.
 	IdleTimeout time.Duration
+	// Route, when enabled, may latch the process onto the host internet after
+	// the VPN exit path fails. Nil keeps every failure fail-closed.
+	Route *Route
+	// Direct dials the host internet. It is used only after Route latches.
+	Direct DirectDialer
+	// Notify receives a bounded exit-path failure. It must not be given
+	// destinations, credentials or payloads.
+	Notify func(reason, transport string, fallback bool)
+	notes  *exitNotes
 }
 
 func (d *Deps) applyDefaults() {
@@ -65,6 +74,12 @@ func (d *Deps) applyDefaults() {
 	}
 	if d.DialAttempts <= 0 {
 		d.DialAttempts = 3
+	}
+	if d.Direct.Guard == nil {
+		d.Direct.Guard = d.Guard
+	}
+	if d.notes == nil {
+		d.notes = &exitNotes{}
 	}
 }
 
@@ -139,19 +154,26 @@ func (d *Deps) connectUpstream(ctx context.Context, pol policy.Policy, host stri
 	if err := d.Guard.CheckHost(host); err != nil {
 		return nil, nil, err
 	}
+	if d.Route.UseDirect() {
+		conn, err := d.Direct.DialHost(ctx, "tcp", host, port)
+		return conn, nil, err
+	}
 	address := net.JoinHostPort(host, strconv.Itoa(port))
 
 	var lastErr error
+	exitFailure := false
+	refusal := false
 	for attempt := 0; attempt < d.DialAttempts; attempt++ {
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
 		lease, err := d.Pool.Acquire(ctx, pol, host)
 		if err != nil {
-			if lastErr != nil {
-				return nil, nil, lastErr
+			lastErr = err
+			if exitPathError(err, nil) {
+				exitFailure = true
 			}
-			return nil, nil, err
+			break
 		}
 
 		conn, err := d.dialOnce(ctx, lease, address)
@@ -161,13 +183,26 @@ func (d *Deps) connectUpstream(ctx context.Context, pol policy.Policy, host stri
 		// Back the slot off and let the next attempt choose another one.
 		d.Pool.NoteDialFailure(lease, err)
 		lease.Release()
+		if exitPathError(err, lease) {
+			exitFailure = true
+		} else {
+			// A destination or policy refusal proves the exit path can answer.
+			// Do not hide that by leaving from the host.
+			refusal = true
+		}
 		lastErr = fmt.Errorf("proxy: dial target via %s: %w", lease.Slot.ID, err)
-		d.Logger.Debug("egress attempt failed",
-			slog.String("slot", lease.Slot.ID),
-			slog.Int("attempt", attempt+1),
-			errorTypeAttr(err))
+		if d.Logger != nil {
+			d.Logger.Debug("egress attempt failed",
+				slog.String("slot", lease.Slot.ID),
+				slog.Int("attempt", attempt+1),
+				errorTypeAttr(err))
+		}
 	}
-	return nil, nil, lastErr
+	if !exitFailure || refusal || !d.useDirectAfter("tcp") {
+		return nil, nil, lastErr
+	}
+	conn, err := d.Direct.DialHost(ctx, "tcp", host, port)
+	return conn, nil, err
 }
 
 func (d *Deps) dialOnce(ctx context.Context, lease *pool.Lease, address string) (net.Conn, error) {

@@ -536,6 +536,24 @@ func (l *Lease) DialContext(ctx context.Context, network, address string) (net.C
 	return l.dialer.DialContext(ctx, network, address)
 }
 
+// ExitReady reports whether this lease's own tunnel has completed a handshake.
+// Chained leases report true: a reached proxy already distinguishes destination
+// refusal from a broken path. A direct tunnel with no handshake is not ready.
+func (l *Lease) ExitReady() bool {
+	if l == nil || l.dialer == nil {
+		return false
+	}
+	if l.Chained {
+		return true
+	}
+	ready, ok := l.dialer.(interface{ HasHandshake() (bool, error) })
+	if !ok {
+		return true
+	}
+	up, err := ready.HasHandshake()
+	return err == nil && up
+}
+
 // Associate opens UDP at the leased SOCKS exit, without selecting another path.
 func (l *Lease) Associate(ctx context.Context) (net.Conn, error) {
 	dialer, ok := l.dialer.(interface {

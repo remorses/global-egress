@@ -50,11 +50,19 @@ func (s *SOCKS5Server) handleUDP(parent context.Context, client net.Conn, pol po
 		close(ownerDone)
 	}()
 	defer func() { _ = client.Close(); <-ownerDone }()
+	if s.deps.Route.UseDirect() {
+		s.acceptUDP(ctx, client, peer.IP, port, nil, s.deps.directFunc())
+		return
+	}
 	started := time.Now()
 	acquireCtx, acquireCancel := context.WithTimeout(ctx, s.deps.DialTimeout)
 	lease, err := s.deps.Pool.Acquire(acquireCtx, pol, "")
 	acquireCancel()
 	if err != nil {
+		if exitPathError(err, nil) && s.deps.useDirectAfter("udp") {
+			s.acceptUDP(ctx, client, peer.IP, port, nil, s.deps.directFunc())
+			return
+		}
 		s.deps.observeRequestPhase(pol, lease, requestResult(err), pool.TimeoutPhaseAcquire, time.Since(started))
 		_ = writeReply(client, replyCodeFor(err), nil)
 		return
@@ -76,6 +84,14 @@ func (s *SOCKS5Server) handleUDP(parent context.Context, client net.Conn, pol po
 			if ctx.Err() == nil && !errors.Is(err, socksdial.ErrDestination) {
 				s.deps.Pool.NoteDialFailure(lease, err)
 			}
+			// No success reply has been sent, so this association can move as a
+			// whole. A later datagram must not mix VPN and host paths.
+			if exitPathError(err, lease) && s.deps.useDirectAfter("udp") {
+				_ = packet.Close()
+				lease.Release()
+				s.acceptUDP(ctx, client, peer.IP, port, nil, s.deps.directFunc())
+				return
+			}
 			s.deps.observeRequestPhase(pol, lease, requestResult(err), pool.TimeoutPhaseAcquire, time.Since(started))
 			_ = writeReply(client, repCommandNotSupported, nil)
 			return
@@ -87,10 +103,27 @@ func (s *SOCKS5Server) handleUDP(parent context.Context, client net.Conn, pol po
 		return
 	}
 	s.deps.observeRequest(pol, lease, pool.RequestSuccess, time.Since(started))
-	s.relayUDP(ctx, cancel, packet, chained, lease, peer.IP, port)
+	s.relayUDP(ctx, cancel, packet, chained, lease, peer.IP, port, nil)
 }
 
-func (s *SOCKS5Server) relayUDP(ctx context.Context, cancel context.CancelFunc, packet *net.UDPConn, chained net.Conn, lease *pool.Lease, peerIP net.IP, sourcePort int) {
+func (s *SOCKS5Server) acceptUDP(ctx context.Context, client net.Conn, peerIP net.IP, sourcePort int, lease *pool.Lease, dial func(context.Context, string, string) (net.Conn, error)) {
+	local := client.LocalAddr().(*net.TCPAddr)
+	packet, err := net.ListenUDP("udp", &net.UDPAddr{IP: local.IP, Zone: local.Zone})
+	if err != nil {
+		_ = writeReply(client, repGeneralFailure, nil)
+		return
+	}
+	defer packet.Close()
+	bound := packet.LocalAddr().(*net.UDPAddr)
+	if err := writeReply(client, repSuccess, &net.TCPAddr{IP: bound.IP, Port: bound.Port, Zone: bound.Zone}); err != nil {
+		return
+	}
+	relayCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	s.relayUDP(relayCtx, cancel, packet, nil, lease, peerIP, sourcePort, dial)
+}
+
+func (s *SOCKS5Server) relayUDP(ctx context.Context, cancel context.CancelFunc, packet *net.UDPConn, chained net.Conn, lease *pool.Lease, peerIP net.IP, sourcePort int, dial func(context.Context, string, string) (net.Conn, error)) {
 	idle := s.deps.IdleTimeout
 	if idle <= 0 {
 		idle = defaultUDPIdle
@@ -209,12 +242,17 @@ func (s *SOCKS5Server) relayUDP(ctx context.Context, cancel context.CancelFunc, 
 				}
 				if flow == nil {
 					dialCtx, dialCancel := context.WithTimeout(ctx, s.deps.DialTimeout)
-					flow, err = lease.DialContext(dialCtx, "udp", address)
+					if dial != nil {
+						flow, err = dial(dialCtx, "udp", address)
+					} else {
+						flow, err = lease.DialContext(dialCtx, "udp", address)
+					}
 					dialCancel()
 					if err != nil {
-						if ctx.Err() == nil {
+						if ctx.Err() == nil && lease != nil {
 							s.deps.Pool.NoteDialFailure(lease, err)
 						}
+						// Do not flip this association onto another path.
 						continue
 					}
 					if err := s.deps.Guard.CheckResolved(flow.RemoteAddr()); err != nil {

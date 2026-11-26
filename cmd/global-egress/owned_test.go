@@ -69,6 +69,13 @@ auto = 0
 	return path
 }
 
+func TestOwnedModeRejectsDirectFallback(t *testing.T) {
+	err := runServeIO(context.Background(), []string{"-owner-stdin", "-direct-fallback"}, bytes.NewReader(nil), io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "fail-closed") {
+		t.Fatalf("error = %v, want hosted fail-closed rejection", err)
+	}
+}
+
 func TestOwnedServeEOFAndReadiness(t *testing.T) {
 	path := ownedConfigFile(t, "127.0.0.1:0")
 	owner, writer := io.Pipe()

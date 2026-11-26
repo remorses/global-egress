@@ -34,6 +34,11 @@ only do wire format.
   (`http.go`) and `replyCodeFor` (`proxy.go`). A new `pool.Err*` needs both.
 - Dial failures back the slot off (`NoteDialFailure`) and retry another slot up to
   `DialAttempts`. Individual exits failing is normal operation, not an error path.
+- `-direct-fallback` is the only host-internet path. It latches the whole process
+  after an exit-path failure and never returns. Auth, policy, budgets, destination
+  refusal and `netguard` denials do not latch. Direct dials still refuse private
+  and metadata addresses, even if the operator cleared `denied_cidrs`. Owned mode
+  rejects the flag.
 
 ## CONVENTIONS
 

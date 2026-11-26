@@ -20,6 +20,7 @@ import (
 	"github.com/minpeter/global-egress/internal/netguard"
 	"github.com/minpeter/global-egress/internal/pool"
 	"github.com/minpeter/global-egress/internal/proxy"
+	"github.com/minpeter/global-egress/internal/strada"
 )
 
 func runServe(ctx context.Context, args []string) error {
@@ -32,8 +33,12 @@ func runServeIO(ctx context.Context, args []string, input io.Reader, output io.W
 	ownerStdin := fs.Bool("owner-stdin", false, "stop when the parent's stdin pipe closes")
 	readyStdout := fs.Bool("ready-stdout", false, "write global-egress-ready after all listeners bind")
 	expectedSOCKS5 := fs.String("expected-socks5", "", "require this exact configured SOCKS5 endpoint (required with owner-stdin)")
+	directFallback := fs.Bool("direct-fallback", false, "opt-in: after the VPN exit path fails, send new connections from this host's internet (host public IP and DNS). Off by default. Private and metadata destinations stay blocked. Auth and policy refusals still fail. Restart to leave direct mode. Rejected with -owner-stdin")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *directFallback && *ownerStdin {
+		return errors.New("serve: -direct-fallback cannot be used with -owner-stdin; hosted mode stays fail-closed and must not exit from the host internet")
 	}
 
 	cfg, err := config.Load(*configPath)
@@ -56,6 +61,8 @@ func runServeIO(ctx context.Context, args []string, input io.Reader, output io.W
 		}()
 	}
 	logger := newLogger(cfg.Log)
+	telemetry := strada.Start("global-egress", buildVersion())
+	defer telemetry.Flush()
 	startedAt := time.Now()
 
 	bundle := &catalog.Bundle{}
@@ -169,6 +176,8 @@ func runServeIO(ctx context.Context, args []string, input io.Reader, output io.W
 		DialTimeout:    cfg.Pool.DialTimeout,
 		DialAttempts:   cfg.Pool.DialAttempts,
 		IdleTimeout:    cfg.Pool.RelayIdleTimeout,
+		Route:          proxy.NewRoute(*directFallback),
+		Notify:         telemetry.ExitFailed,
 	}
 
 	if cfg.Listen.SOCKS5 != "" {
