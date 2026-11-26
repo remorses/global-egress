@@ -72,6 +72,59 @@ func TestRouteLatchIsStickyAndOffByDefault(t *testing.T) {
 	}
 }
 
+func TestDirectDialRefusesUnspecifiedAndPrivate(t *testing.T) {
+	guard, err := netguard.New([]string{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialed := false
+	dialer := DirectDialer{Guard: guard, Dial: func(context.Context, string, string) (net.Conn, error) {
+		dialed = true
+		return nil, errors.New("dialed")
+	}}
+	if _, err := dialer.DialHost(context.Background(), "tcp", "::", 80); err == nil || dialed {
+		t.Fatalf("unspecified dial err=%v dialed=%v", err, dialed)
+	}
+}
+
+func TestLatchedRouteStillRejectsPolicy(t *testing.T) {
+	guard, err := netguard.New(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	egress, err := pool.NewWithSpecs([]pool.Spec{{
+		ID: "only", Kind: pool.KindDirectSocks, SocksAddr: "127.0.0.1:1",
+	}}, nil, pool.Options{DialAttempts: 1, MaxSessionTTL: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer egress.Close()
+	route := NewRoute(true)
+	route.Latch()
+	dialed := false
+	deps := Deps{
+		Pool:   egress,
+		Guard:  guard,
+		Route:  route,
+		Logger: discardLogger(),
+		Direct: DirectDialer{Guard: guard, Dial: func(context.Context, string, string) (net.Conn, error) {
+			dialed = true
+			return nil, errors.New("dialed")
+		}},
+	}
+	_, _, err = deps.connectUpstream(context.Background(), policy.Policy{TTL: time.Hour}, "example.com", 80)
+	if !errors.Is(err, pool.ErrPolicy) || dialed {
+		t.Fatalf("err=%v dialed=%v, latched route must still enforce policy", err, dialed)
+	}
+}
+
+func TestNilLeaseHeadersDoNotPanic(t *testing.T) {
+	headers := egressHeaders(nil, policy.Policy{})
+	if headers["X-Egress-Slot"] != "direct" || headers["X-Egress-Country"] != "" {
+		t.Fatalf("headers = %#v", headers)
+	}
+}
+
 func TestDirectDialRefusesPrivateEvenIfGuardIsOpen(t *testing.T) {
 	open, err := netguard.New([]string{}, nil)
 	if err != nil {

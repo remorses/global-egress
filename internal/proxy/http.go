@@ -171,8 +171,8 @@ func (s *HTTPServer) handleConnect(w http.ResponseWriter, r *http.Request, pol p
 	sent += pipelined
 	s.deps.Pool.RecordTraffic(lease, sent, received)
 	log.Info("session finished",
-		slog.String("slot", lease.Slot.ID),
-		slog.Bool("egress_ip_measured", lease.PublicIP.IsValid()),
+		slog.String("slot", leaseSlot(lease)),
+		slog.Bool("egress_ip_measured", leaseMeasured(lease)),
 		policyLogAttr(pol),
 		slog.Int64("sent", sent),
 		slog.Int64("received", received),
@@ -255,13 +255,25 @@ func (s *HTTPServer) handleForward(w http.ResponseWriter, r *http.Request, pol p
 	// would silently pin later requests to an earlier slot.
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			dialAdmitted := func(ctx context.Context, network, address string) (net.Conn, error) {
+				host, portText, err := net.SplitHostPort(address)
+				if err != nil {
+					return nil, err
+				}
+				port, err := strconv.Atoi(portText)
+				if err != nil {
+					return nil, err
+				}
+				conn, _, err := s.deps.dialDirect(ctx, pol, network, host, port)
+				return conn, err
+			}
 			if s.deps.Route.UseDirect() {
-				return s.deps.directFunc()(ctx, network, address)
+				return dialAdmitted(ctx, network, address)
 			}
 			conn, err := lease.DialContext(ctx, network, address)
 			if err != nil {
 				if exitPathError(err, lease) && s.deps.useDirectAfter("tcp") {
-					return s.deps.directFunc()(ctx, network, address)
+					return dialAdmitted(ctx, network, address)
 				}
 				return nil, err
 			}
@@ -297,7 +309,7 @@ func (s *HTTPServer) handleForward(w http.ResponseWriter, r *http.Request, pol p
 		s.deps.observeRequestPhase(
 			pol, lease, upstreamResult(err), pool.TimeoutPhaseUpstream, time.Since(started))
 		log.Warn("upstream request failed",
-			slog.String("slot", lease.Slot.ID),
+			slog.String("slot", leaseSlot(lease)),
 			errorTypeAttr(err))
 		http.Error(w, "upstream request failed", http.StatusBadGateway)
 		return
@@ -311,8 +323,8 @@ func (s *HTTPServer) handleForward(w http.ResponseWriter, r *http.Request, pol p
 	s.deps.Pool.RecordTraffic(lease, uploaded.n, written)
 
 	log.Info("request finished",
-		slog.String("slot", lease.Slot.ID),
-		slog.Bool("egress_ip_measured", lease.PublicIP.IsValid()),
+		slog.String("slot", leaseSlot(lease)),
+		slog.Bool("egress_ip_measured", leaseMeasured(lease)),
 		policyLogAttr(pol),
 		slog.Int("status", resp.StatusCode),
 		slog.Int64("bytes", written),
@@ -407,10 +419,24 @@ func validHeaderValue(value string) bool {
 // proxy username, and a client that drops the credentials still gets a perfectly
 // good response from an arbitrary exit. Echoing what the server actually parsed is
 // what turns that into something a caller can notice.
+func leaseSlot(lease *pool.Lease) string {
+	if lease == nil {
+		return "direct"
+	}
+	return lease.Slot.ID
+}
+
+func leaseMeasured(lease *pool.Lease) bool {
+	return lease != nil && lease.PublicIP.IsValid()
+}
+
 func egressHeaders(lease *pool.Lease, pol policy.Policy) map[string]string {
 	headers := map[string]string{
-		"X-Egress-Slot":   lease.Slot.ID,
+		"X-Egress-Slot":   leaseSlot(lease),
 		"X-Egress-Policy": pol.String(),
+	}
+	if lease == nil {
+		return headers
 	}
 	if lease.Slot.Country != "" {
 		headers["X-Egress-Country"] = lease.Slot.Country

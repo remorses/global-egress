@@ -72,7 +72,7 @@ func (d DirectDialer) DialHost(ctx context.Context, network, host string, port i
 	}
 	for _, addr := range addrs {
 		if err := checkAddr(d.Guard, addr); err != nil {
-			// One private or metadata answer refuses the name. Do not dial another.
+			// One private, unspecified, or metadata answer refuses the name.
 			return nil, err
 		}
 	}
@@ -116,7 +116,7 @@ func checkHost(guard *netguard.Guard, host string) error {
 }
 
 func checkAddr(guard *netguard.Guard, addr netip.Addr) error {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.IsUnspecified() {
 		return errors.New("netguard: invalid address")
 	}
 	if err := baselineGuard.CheckAddr(addr); err != nil {
@@ -183,13 +183,15 @@ func exitPathError(err error, lease *pool.Lease) bool {
 	if errors.Is(err, pool.ErrExhausted) {
 		return true
 	}
-	if lease != nil && lease.Chained {
+	if lease == nil {
+		// Acquire failed before a lease existed. A non-policy error is the exit
+		// failing to come up, including a handshake error that is not ErrExhausted yet.
+		return !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, pool.ErrExhausted)
+	}
+	if lease.Chained {
 		return true
 	}
-	if lease != nil && !lease.ExitReady() {
-		return true
-	}
-	return false
+	return !lease.ExitReady()
 }
 
 func blockedExitError(err error) bool {
@@ -273,6 +275,18 @@ func (d *Deps) noteExit(reason, transport string, fallback bool) {
 	if d.Notify != nil {
 		d.Notify(reason, transport, fallback)
 	}
+}
+
+type releasedConn struct {
+	net.Conn
+	release func()
+}
+
+func (c *releasedConn) Close() error {
+	if c.release != nil {
+		c.release()
+	}
+	return c.Conn.Close()
 }
 
 func (d *Deps) directFunc() func(context.Context, string, string) (net.Conn, error) {

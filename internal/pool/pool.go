@@ -592,7 +592,9 @@ func (p *Pool) Acquire(ctx context.Context, pol policy.Policy, target string) (*
 		state, sticky, reservation, err := p.pick(pol, target)
 		if err != nil {
 			if lastErr != nil {
-				return nil, lastErr
+				// The slot failed to come up, then nothing else was eligible.
+				// Keep that as an exit failure, not a fresh policy miss.
+				return nil, fmt.Errorf("%w: %w", ErrExhausted, lastErr)
 			}
 			return nil, err
 		}
@@ -654,6 +656,52 @@ func (p *Pool) recordAcquisitionLocked(state *slotState) {
 // ID returns the slot ID.
 func (s *slotState) ID() string { return s.spec.ID }
 
+// CheckPolicy applies the same safety limits as slot selection, without choosing
+// an exit. Direct fallback calls it so a latched path cannot skip them.
+func (p *Pool) CheckPolicy(pol policy.Policy) error {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.policyLimitLocked(pol)
+}
+
+// ReserveClient counts one client connection against the same limit as a lease.
+// The returned function releases it. Direct connections use this because they
+// have no slot lease.
+func (p *Pool) ReserveClient() (func(), error) {
+	if p == nil {
+		return func() {}, nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.opts.MaxConcurrentConns > 0 && p.leased+p.pendingLeases >= p.opts.MaxConcurrentConns {
+		p.statBusy++
+		return nil, ErrBusy
+	}
+	p.leased++
+	return p.releaseClient, nil
+}
+
+func (p *Pool) releaseClient() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.leased > 0 {
+		p.leased--
+	}
+}
+
+func (p *Pool) policyLimitLocked(pol policy.Policy) error {
+	if pol.TTL > p.opts.MaxSessionTTL {
+		return fmt.Errorf("%w: ttl %s exceeds maximum %s", ErrPolicy, pol.TTL, p.opts.MaxSessionTTL)
+	}
+	if pol.BatchTTL > p.opts.MaxBatchTTL {
+		return fmt.Errorf("%w: bttl %s exceeds maximum %s", ErrPolicy, pol.BatchTTL, p.opts.MaxBatchTTL)
+	}
+	return nil
+}
+
 // pick chooses the next slot to try. The returned bool reports whether the
 // choice came from a sticky session.
 func (p *Pool) pick(
@@ -665,21 +713,8 @@ func (p *Pool) pick(
 
 	now := time.Now()
 	p.expireLocked(now)
-	if pol.TTL > p.opts.MaxSessionTTL {
-		return nil, false, nil, fmt.Errorf(
-			"%w: ttl %s exceeds maximum %s",
-			ErrPolicy,
-			pol.TTL,
-			p.opts.MaxSessionTTL,
-		)
-	}
-	if pol.BatchTTL > p.opts.MaxBatchTTL {
-		return nil, false, nil, fmt.Errorf(
-			"%w: bttl %s exceeds maximum %s",
-			ErrPolicy,
-			pol.BatchTTL,
-			p.opts.MaxBatchTTL,
-		)
+	if err := p.policyLimitLocked(pol); err != nil {
+		return nil, false, nil, err
 	}
 	if pol.HealthScope != "" {
 		target = pol.HealthScope

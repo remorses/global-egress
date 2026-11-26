@@ -155,8 +155,7 @@ func (d *Deps) connectUpstream(ctx context.Context, pol policy.Policy, host stri
 		return nil, nil, err
 	}
 	if d.Route.UseDirect() {
-		conn, err := d.Direct.DialHost(ctx, "tcp", host, port)
-		return conn, nil, err
+		return d.dialDirect(ctx, pol, "tcp", host, port)
 	}
 	address := net.JoinHostPort(host, strconv.Itoa(port))
 
@@ -172,6 +171,9 @@ func (d *Deps) connectUpstream(ctx context.Context, pol policy.Policy, host stri
 			lastErr = err
 			if exitPathError(err, nil) {
 				exitFailure = true
+			} else {
+				// A later policy or budget refusal vetoes fallback for this request.
+				refusal = true
 			}
 			break
 		}
@@ -201,8 +203,35 @@ func (d *Deps) connectUpstream(ctx context.Context, pol policy.Policy, host stri
 	if !exitFailure || refusal || !d.useDirectAfter("tcp") {
 		return nil, nil, lastErr
 	}
-	conn, err := d.Direct.DialHost(ctx, "tcp", host, port)
-	return conn, nil, err
+	return d.dialDirect(ctx, pol, "tcp", host, port)
+}
+
+func (d *Deps) dialDirect(ctx context.Context, pol policy.Policy, network, host string, port int) (net.Conn, *pool.Lease, error) {
+	release, err := d.admit(pol)
+	if err != nil {
+		return nil, nil, err
+	}
+	conn, err := d.Direct.DialHost(ctx, network, host, port)
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	return &releasedConn{Conn: conn, release: release}, nil, nil
+}
+
+func (d *Deps) admit(pol policy.Policy) (func(), error) {
+	if d.Pool == nil {
+		return func() {}, nil
+	}
+	if err := d.Pool.CheckPolicy(pol); err != nil {
+		return nil, err
+	}
+	release, err := d.Pool.ReserveClient()
+	if err != nil {
+		return nil, err
+	}
+	var once sync.Once
+	return func() { once.Do(release) }, nil
 }
 
 func (d *Deps) dialOnce(ctx context.Context, lease *pool.Lease, address string) (net.Conn, error) {

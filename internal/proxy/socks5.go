@@ -160,8 +160,8 @@ func (s *SOCKS5Server) handle(ctx context.Context, client net.Conn) {
 	sent, received := relay(client, upstream, s.deps.IdleTimeout)
 	s.deps.Pool.RecordTraffic(lease, sent, received)
 	log.Info("session finished",
-		slog.String("slot", lease.Slot.ID),
-		slog.Bool("egress_ip_measured", lease.PublicIP.IsValid()),
+		slog.String("slot", leaseSlot(lease)),
+		slog.Bool("egress_ip_measured", leaseMeasured(lease)),
 		policyLogAttr(pol),
 		slog.Int64("sent", sent),
 		slog.Int64("received", received),

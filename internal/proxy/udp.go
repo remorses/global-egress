@@ -51,7 +51,7 @@ func (s *SOCKS5Server) handleUDP(parent context.Context, client net.Conn, pol po
 	}()
 	defer func() { _ = client.Close(); <-ownerDone }()
 	if s.deps.Route.UseDirect() {
-		s.acceptUDP(ctx, client, peer.IP, port, nil, s.deps.directFunc())
+		s.acceptUDP(ctx, client, pol, peer.IP, port, nil, s.deps.directFunc())
 		return
 	}
 	started := time.Now()
@@ -60,7 +60,7 @@ func (s *SOCKS5Server) handleUDP(parent context.Context, client net.Conn, pol po
 	acquireCancel()
 	if err != nil {
 		if exitPathError(err, nil) && s.deps.useDirectAfter("udp") {
-			s.acceptUDP(ctx, client, peer.IP, port, nil, s.deps.directFunc())
+			s.acceptUDP(ctx, client, pol, peer.IP, port, nil, s.deps.directFunc())
 			return
 		}
 		s.deps.observeRequestPhase(pol, lease, requestResult(err), pool.TimeoutPhaseAcquire, time.Since(started))
@@ -89,7 +89,7 @@ func (s *SOCKS5Server) handleUDP(parent context.Context, client net.Conn, pol po
 			if exitPathError(err, lease) && s.deps.useDirectAfter("udp") {
 				_ = packet.Close()
 				lease.Release()
-				s.acceptUDP(ctx, client, peer.IP, port, nil, s.deps.directFunc())
+				s.acceptUDP(ctx, client, pol, peer.IP, port, nil, s.deps.directFunc())
 				return
 			}
 			s.deps.observeRequestPhase(pol, lease, requestResult(err), pool.TimeoutPhaseAcquire, time.Since(started))
@@ -106,7 +106,13 @@ func (s *SOCKS5Server) handleUDP(parent context.Context, client net.Conn, pol po
 	s.relayUDP(ctx, cancel, packet, chained, lease, peer.IP, port, nil)
 }
 
-func (s *SOCKS5Server) acceptUDP(ctx context.Context, client net.Conn, peerIP net.IP, sourcePort int, lease *pool.Lease, dial func(context.Context, string, string) (net.Conn, error)) {
+func (s *SOCKS5Server) acceptUDP(ctx context.Context, client net.Conn, pol policy.Policy, peerIP net.IP, sourcePort int, lease *pool.Lease, dial func(context.Context, string, string) (net.Conn, error)) {
+	release, err := s.deps.admit(pol)
+	if err != nil {
+		_ = writeReply(client, replyCodeFor(err), nil)
+		return
+	}
+	defer release()
 	local := client.LocalAddr().(*net.TCPAddr)
 	packet, err := net.ListenUDP("udp", &net.UDPAddr{IP: local.IP, Zone: local.Zone})
 	if err != nil {
