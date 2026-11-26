@@ -8,10 +8,13 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/minpeter/global-egress/internal/policy"
 	"github.com/minpeter/global-egress/internal/pool"
+	"github.com/minpeter/global-egress/internal/socksudp"
 )
 
 // SOCKS5 wire constants.
@@ -26,9 +29,8 @@ const (
 
 	cmdConnect = 0x01
 
-	atypIPv4   = 0x01
-	atypDomain = 0x03
-	atypIPv6   = 0x04
+	atypIPv4 = 0x01
+	atypIPv6 = 0x04
 
 	repSuccess             = 0x00
 	repGeneralFailure      = 0x01
@@ -44,25 +46,25 @@ const handshakeTimeout = 30 * time.Second
 
 // SOCKS5Server serves the pool over SOCKS5.
 //
-// Only CONNECT is implemented. BIND has no meaning here, and UDP ASSOCIATE would
-// require a UDP path through the tunnel that the netstack dialer does not expose
-// for arbitrary peers; QUIC clients therefore fall back to TCP.
+// CONNECT and authenticated UDP ASSOCIATE share pool leases and guards.
 type SOCKS5Server struct {
-	deps *Deps
+	deps    *Deps
+	clients chan struct{}
 }
 
 // NewSOCKS5 builds a SOCKS5 server.
 func NewSOCKS5(deps Deps) *SOCKS5Server {
 	deps.applyDefaults()
-	return &SOCKS5Server{deps: &deps}
+	return &SOCKS5Server{deps: &deps, clients: make(chan struct{}, 256)}
 }
 
 // Serve accepts connections until the listener is closed.
 func (s *SOCKS5Server) Serve(ctx context.Context, listener net.Listener) error {
-	go func() {
-		<-ctx.Done()
-		_ = listener.Close()
-	}()
+	ctx, cancel := context.WithCancel(ctx)
+	var handlers sync.WaitGroup
+	defer func() { cancel(); handlers.Wait() }()
+	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
+	defer stop()
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -77,12 +79,24 @@ func (s *SOCKS5Server) Serve(ctx context.Context, listener net.Listener) error {
 			}
 			return err
 		}
-		go s.handle(ctx, conn)
+		select {
+		case s.clients <- struct{}{}:
+			handlers.Add(1)
+			go func() {
+				defer handlers.Done()
+				defer func() { <-s.clients }()
+				s.handle(ctx, conn)
+			}()
+		default:
+			_ = conn.Close()
+		}
 	}
 }
 
 func (s *SOCKS5Server) handle(ctx context.Context, client net.Conn) {
 	defer client.Close()
+	stop := context.AfterFunc(ctx, func() { _ = client.Close() })
+	defer stop()
 	log := s.deps.Logger.With(slog.String("proto", "socks5"))
 
 	if err := s.deps.checkClient(client.RemoteAddr()); err != nil {
@@ -107,9 +121,13 @@ func (s *SOCKS5Server) handle(ctx context.Context, client net.Conn) {
 		return
 	}
 
-	host, port, err := readRequest(client)
+	command, host, port, err := readCommandRequest(client)
 	if err != nil {
 		log.Debug("bad request", errorTypeAttr(err))
+		return
+	}
+	if command == 3 {
+		s.handleUDP(ctx, client, pol, host, port)
 		return
 	}
 
@@ -127,6 +145,8 @@ func (s *SOCKS5Server) handle(ctx context.Context, client net.Conn) {
 	s.deps.observeRequest(pol, lease, pool.RequestSuccess, time.Since(started))
 	defer lease.Release()
 	defer upstream.Close()
+	stopUpstream := context.AfterFunc(ctx, func() { _ = upstream.Close() })
+	defer stopUpstream()
 
 	if err := writeReply(client, repSuccess, upstream.LocalAddr()); err != nil {
 		log.Debug("reply failed", errorTypeAttr(err))
@@ -237,57 +257,30 @@ func readUserPass(client net.Conn) (username, password string, err error) {
 	return username, string(buf), nil
 }
 
-// readRequest parses a CONNECT request and returns the destination.
-func readRequest(client net.Conn) (host string, port int, err error) {
-	header := make([]byte, 4)
+func readCommandRequest(client net.Conn) (command byte, host string, port int, err error) {
+	header := make([]byte, 3)
 	if _, err := io.ReadFull(client, header); err != nil {
-		return "", 0, err
+		return 0, "", 0, err
 	}
 	if header[0] != socksVersion {
-		return "", 0, fmt.Errorf("unsupported SOCKS version %d", header[0])
+		return 0, "", 0, fmt.Errorf("unsupported SOCKS version %d", header[0])
 	}
-	if header[1] != cmdConnect {
+	if header[2] != 0 || (header[1] != cmdConnect && header[1] != 3) {
 		_ = writeReply(client, repCommandNotSupported, nil)
-		return "", 0, fmt.Errorf("unsupported command %d", header[1])
+		return 0, "", 0, fmt.Errorf("unsupported command %d", header[1])
 	}
-
-	switch header[3] {
-	case atypIPv4:
-		buf := make([]byte, net.IPv4len)
-		if _, err := io.ReadFull(client, buf); err != nil {
-			return "", 0, err
-		}
-		host = net.IP(buf).String()
-	case atypIPv6:
-		buf := make([]byte, net.IPv6len)
-		if _, err := io.ReadFull(client, buf); err != nil {
-			return "", 0, err
-		}
-		host = net.IP(buf).String()
-	case atypDomain:
-		lengthByte := make([]byte, 1)
-		if _, err := io.ReadFull(client, lengthByte); err != nil {
-			return "", 0, err
-		}
-		buf := make([]byte, int(lengthByte[0]))
-		if _, err := io.ReadFull(client, buf); err != nil {
-			return "", 0, err
-		}
-		host = string(buf)
-	default:
+	address, err := socksudp.ReadAddress(client)
+	if err != nil {
 		_ = writeReply(client, repAddrNotSupported, nil)
-		return "", 0, fmt.Errorf("unsupported address type %d", header[3])
+		return 0, "", 0, err
 	}
-
-	portBuf := make([]byte, 2)
-	if _, err := io.ReadFull(client, portBuf); err != nil {
-		return "", 0, err
+	host, port, err = splitTargetHostPort(address, 0)
+	if header[1] == 3 {
+		var portText string
+		host, portText, err = net.SplitHostPort(address)
+		port, _ = strconv.Atoi(portText)
 	}
-	port = int(binary.BigEndian.Uint16(portBuf))
-	if host == "" || port == 0 {
-		return "", 0, errors.New("empty destination")
-	}
-	return host, port, nil
+	return header[1], host, port, err
 }
 
 // writeReply sends a SOCKS5 reply. bound may be nil, in which case 0.0.0.0:0 is

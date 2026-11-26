@@ -356,9 +356,10 @@ func (p *Pool) dialerForSocksSlot(ctx context.Context, state *slotState) (Dialer
 		exitCountry := state.spec.Country
 		dialer := &measuringDialer{
 			inner: &socksdial.Dialer{
-				Base:      tunnel,
-				ProxyAddr: state.spec.SocksAddr,
-				Timeout:   p.opts.HandshakeTimeout,
+				Base:         tunnel,
+				ProxyAddr:    state.spec.SocksAddr,
+				Timeout:      p.opts.HandshakeTimeout,
+				TrustedRelay: true,
 			},
 			observe: func(d time.Duration) { p.recordEntryLatency(entry, exitCountry, d) },
 		}
@@ -373,13 +374,23 @@ func (p *Pool) dialerForSocksSlot(ctx context.Context, state *slotState) (Dialer
 // measuringDialer times each successful dial. The SOCKS negotiation traverses the
 // whole path we care about, so this is a free measurement of entry quality.
 type measuringDialer struct {
-	inner   Dialer
+	inner   *socksdial.Dialer
 	observe func(time.Duration)
 }
 
 func (m *measuringDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	started := time.Now()
 	conn, err := m.inner.DialContext(ctx, network, address)
+	if err == nil && m.observe != nil {
+		m.observe(time.Since(started))
+	}
+	return conn, err
+}
+
+// Associate preserves the selected entry while negotiating the exit's UDP relay.
+func (m *measuringDialer) Associate(ctx context.Context) (net.Conn, error) {
+	started := time.Now()
+	conn, err := m.inner.Associate(ctx)
 	if err == nil && m.observe != nil {
 		m.observe(time.Since(started))
 	}

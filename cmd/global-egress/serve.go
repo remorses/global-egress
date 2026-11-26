@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -22,8 +23,15 @@ import (
 )
 
 func runServe(ctx context.Context, args []string) error {
+	return runServeIO(ctx, args, os.Stdin, os.Stdout)
+}
+
+func runServeIO(ctx context.Context, args []string, input io.Reader, output io.Writer) error {
 	fs := newFlagSet("serve")
 	configPath := fs.String("config", "/etc/global-egress/config.toml", "configuration file")
+	ownerStdin := fs.Bool("owner-stdin", false, "stop when the parent's stdin pipe closes")
+	readyStdout := fs.Bool("ready-stdout", false, "write global-egress-ready after all listeners bind")
+	expectedSOCKS5 := fs.String("expected-socks5", "", "require this exact configured SOCKS5 endpoint (required with owner-stdin)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -31,6 +39,21 @@ func runServe(ctx context.Context, args []string) error {
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		return err
+	}
+	if *expectedSOCKS5 != "" && cfg.Listen.SOCKS5 != *expectedSOCKS5 {
+		return errors.New("serve: configured SOCKS5 listener differs from expected-socks5")
+	}
+	if *ownerStdin {
+		if err := validateOwnedConfig(cfg, *expectedSOCKS5); err != nil {
+			return err
+		}
+		ownerCtx, ownerCancel := context.WithCancel(ctx)
+		defer ownerCancel()
+		ctx = ownerCtx
+		go func() {
+			_, _ = io.Copy(io.Discard, input)
+			ownerCancel()
+		}()
 	}
 	logger := newLogger(cfg.Log)
 	startedAt := time.Now()
@@ -57,6 +80,26 @@ func runServe(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if *ownerStdin {
+		count := len(entrySlots)
+		for _, spec := range specs {
+			if spec.Kind == pool.KindWireGuard {
+				count++
+			}
+		}
+		if count < 1 || count > 2 {
+			return errors.New("serve: owned mode requires one or two WireGuard entries")
+		}
+	}
+	listeners, err := bindServiceListeners(cfg.Listen)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		for _, listener := range listeners {
+			_ = listener.Close()
+		}
+	}()
 
 	guard, err := netguard.New(cfg.Destinations.DeniedCIDRs, cfg.Destinations.AllowedPorts)
 	if err != nil {
@@ -88,6 +131,7 @@ func runServe(ctx context.Context, args []string) error {
 	defer cancel()
 
 	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
 	errs := make(chan error, 3)
 
 	directSlots := make([]string, 0)
@@ -128,10 +172,7 @@ func runServe(ctx context.Context, args []string) error {
 	}
 
 	if cfg.Listen.SOCKS5 != "" {
-		listener, err := net.Listen("tcp", cfg.Listen.SOCKS5)
-		if err != nil {
-			return fmt.Errorf("listen socks5: %w", err)
-		}
+		listener := listeners["socks5"]
 		logger.Info("socks5 listening", slog.String("address", listener.Addr().String()))
 		server := proxy.NewSOCKS5(deps)
 		wg.Add(1)
@@ -144,10 +185,7 @@ func runServe(ctx context.Context, args []string) error {
 	}
 
 	if cfg.Listen.HTTP != "" {
-		listener, err := net.Listen("tcp", cfg.Listen.HTTP)
-		if err != nil {
-			return fmt.Errorf("listen http: %w", err)
-		}
+		listener := listeners["http"]
 		logger.Info("http proxy listening", slog.String("address", listener.Addr().String()))
 		server := proxy.NewHTTP(deps)
 		wg.Add(1)
@@ -160,10 +198,7 @@ func runServe(ctx context.Context, args []string) error {
 	}
 
 	if cfg.Listen.Control != "" {
-		listener, err := net.Listen("tcp", cfg.Listen.Control)
-		if err != nil {
-			return fmt.Errorf("listen control: %w", err)
-		}
+		listener := listeners["control"]
 		logger.Info("control api listening", slog.String("address", listener.Addr().String()))
 		handler := control.New(control.Options{
 			Pool:           egressPool,
@@ -227,10 +262,18 @@ func runServe(ctx context.Context, args []string) error {
 	if cfg.Pool.Preopen > 0 {
 		go preopen(serveCtx, egressPool, cfg.Pool.Preopen, logger)
 	}
+	if *readyStdout {
+		if err := serveCtx.Err(); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(output, "global-egress-ready\n"); err != nil {
+			return fmt.Errorf("serve: write ready marker: %w", err)
+		}
+	}
 
 	var runErr error
 	select {
-	case <-ctx.Done():
+	case <-serveCtx.Done():
 		logger.Info("shutting down")
 	case runErr = <-errs:
 		logger.Error("listener failed", slog.Any("error", runErr))
@@ -246,6 +289,57 @@ func runServe(ctx context.Context, args []string) error {
 		}
 	}
 	return runErr
+}
+
+func validateOwnedConfig(cfg config.Config, expected string) error {
+	if expected == "" || cfg.Listen.SOCKS5 == "" {
+		return errors.New("serve: owner-stdin requires expected-socks5")
+	}
+	for _, address := range []string{cfg.Listen.SOCKS5, cfg.Listen.HTTP, cfg.Listen.Control} {
+		if address == "" {
+			continue
+		}
+		host, _, err := net.SplitHostPort(address)
+		if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
+			return errors.New("serve: owned listeners must use loopback IP literals")
+		}
+	}
+	if !cfg.Access.RequireAuth || !cfg.Access.RequirePolicy || cfg.Access.Password == "" {
+		return errors.New("serve: owned mode requires a password, require_auth, and require_policy")
+	}
+	if cfg.Listen.Control != "" && cfg.Access.ControlToken == "" {
+		return errors.New("serve: owned control listener requires a token")
+	}
+	if cfg.Pool.MaxActive < 1 || cfg.Pool.MaxActive > 2 ||
+		cfg.Pool.NewTunnelsPerWindow < 1 || cfg.Pool.NewTunnelWindow <= 0 ||
+		cfg.Pool.MaxConcurrentConns < 1 {
+		return errors.New("serve: owned mode requires max_active 1-2 and finite tunnel and client budgets")
+	}
+	if cfg.Pool.IPCheckURL != "" {
+		return errors.New("serve: owned mode requires ip_check_url disabled")
+	}
+	if cfg.Mode == config.ModeRelaySocks && (cfg.Entries.Auto != 0 || len(cfg.Entries.Slots) < 1 || len(cfg.Entries.Slots) > 2) {
+		return errors.New("serve: owned mode requires one or two explicit WireGuard entries")
+	}
+	return nil
+}
+
+func bindServiceListeners(cfg config.ListenConfig) (map[string]net.Listener, error) {
+	listeners := make(map[string]net.Listener)
+	for _, item := range []struct{ name, address string }{{"socks5", cfg.SOCKS5}, {"http", cfg.HTTP}, {"control", cfg.Control}} {
+		if item.address == "" {
+			continue
+		}
+		listener, err := net.Listen("tcp", item.address)
+		if err != nil {
+			for _, opened := range listeners {
+				_ = opened.Close()
+			}
+			return nil, fmt.Errorf("listen %s: %w", item.name, err)
+		}
+		listeners[item.name] = listener
+	}
+	return listeners, nil
 }
 
 // preopen warms up a few tunnels so the first client requests do not pay for a

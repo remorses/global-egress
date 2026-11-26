@@ -9,8 +9,8 @@ import (
 	"github.com/minpeter/global-egress/internal/catalog"
 )
 
-// Dialer is anything that can open a TCP connection, which is all the pool needs
-// from a tunnel or a proxy chain.
+// Dialer opens connections in a tunnel or proxy chain. WireGuard dialers also
+// accept UDP; SOCKS-backed UDP uses the lease's separate Associate method.
 type Dialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }

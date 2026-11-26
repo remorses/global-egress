@@ -10,13 +10,14 @@ package socksdial
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strconv"
 	"time"
+
+	"github.com/minpeter/global-egress/internal/socksudp"
 )
 
 // SOCKS5 wire constants, per RFC 1928.
@@ -50,6 +51,8 @@ type Dialer struct {
 	// Username and Password enable RFC1929 authentication when both are set.
 	Username string
 	Password string
+	// TrustedRelay permits private UDP relay addresses only inside a provider tunnel.
+	TrustedRelay bool
 }
 
 // ContextDialer is the subset of net.Dialer that Base must provide.
@@ -91,6 +94,13 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 }
 
 func (d *Dialer) negotiate(ctx context.Context, conn net.Conn, host string, port int) error {
+	_, err := d.negotiateCommand(ctx, conn, cmdConnect, net.JoinHostPort(host, strconv.Itoa(port)))
+	return err
+}
+
+func (d *Dialer) negotiateCommand(ctx context.Context, conn net.Conn, command byte, address string) (bound string, err error) {
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	// Apply whichever bound is tighter: the caller's deadline or ours.
 	deadline, hasDeadline := ctx.Deadline()
 	if d.Timeout > 0 {
@@ -101,7 +111,7 @@ func (d *Dialer) negotiate(ctx context.Context, conn net.Conn, host string, port
 	}
 	if hasDeadline {
 		if err := conn.SetDeadline(deadline); err != nil {
-			return fmt.Errorf("socksdial: set deadline: %w", err)
+			return "", fmt.Errorf("socksdial: set deadline: %w", err)
 		}
 		// Clear it again so the caller owns the connection's timing afterwards.
 		defer func() { _ = conn.SetDeadline(time.Time{}) }()
@@ -110,19 +120,19 @@ func (d *Dialer) negotiate(ctx context.Context, conn net.Conn, host string, port
 	methods := []byte{methodNoAuth}
 	if d.Username != "" || d.Password != "" {
 		if len(d.Username) > 255 || len(d.Password) > 255 || d.Username == "" || d.Password == "" {
-			return errors.New("socksdial: username and password must be 1-255 bytes")
+			return "", errors.New("socksdial: username and password must be 1-255 bytes")
 		}
 		methods = []byte{methodUsernamePassword}
 	}
 	if _, err := conn.Write(append([]byte{version, byte(len(methods))}, methods...)); err != nil {
-		return fmt.Errorf("socksdial: write greeting: %w", err)
+		return "", fmt.Errorf("socksdial: write greeting: %w", err)
 	}
 	reply := make([]byte, 2)
 	if _, err := io.ReadFull(conn, reply); err != nil {
-		return fmt.Errorf("socksdial: read greeting reply: %w", err)
+		return "", fmt.Errorf("socksdial: read greeting reply: %w", err)
 	}
 	if reply[0] != version {
-		return fmt.Errorf("socksdial: proxy %s answered SOCKS version %d", d.ProxyAddr, reply[0])
+		return "", fmt.Errorf("socksdial: proxy answered SOCKS version %d", reply[0])
 	}
 	if reply[1] == methodUsernamePassword && d.Username != "" && d.Password != "" {
 		auth := []byte{authVersion, byte(len(d.Username))}
@@ -130,89 +140,44 @@ func (d *Dialer) negotiate(ctx context.Context, conn net.Conn, host string, port
 		auth = append(auth, byte(len(d.Password)))
 		auth = append(auth, d.Password...)
 		if _, err := conn.Write(auth); err != nil {
-			return fmt.Errorf("socksdial: write username/password: %w", err)
+			return "", fmt.Errorf("socksdial: write username/password: %w", err)
 		}
 		authReply := make([]byte, 2)
 		if _, err := io.ReadFull(conn, authReply); err != nil {
-			return fmt.Errorf("socksdial: read username/password reply: %w", err)
+			return "", fmt.Errorf("socksdial: read username/password reply: %w", err)
 		}
 		if authReply[0] != authVersion || authReply[1] != authSuccess {
-			return errors.New("socksdial: proxy rejected username/password")
+			return "", errors.New("socksdial: proxy rejected username/password")
 		}
 	} else if reply[1] != methodNoAuth {
-		return fmt.Errorf("socksdial: proxy %s selected unsupported authentication method 0x%02x", d.ProxyAddr, reply[1])
+		return "", fmt.Errorf("socksdial: unsupported authentication method 0x%02x", reply[1])
 	} else if d.Username != "" || d.Password != "" {
-		return errors.New("socksdial: proxy selected unauthenticated access")
+		return "", errors.New("socksdial: proxy selected unauthenticated access")
 	}
 
-	request, err := buildConnect(host, port)
+	request, err := socksudp.AppendAddress([]byte{version, command, 0}, address)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if _, err := conn.Write(request); err != nil {
-		return fmt.Errorf("socksdial: write connect request: %w", err)
+		return "", fmt.Errorf("socksdial: write request: %w", err)
 	}
-	return readConnectReply(conn)
+	return readReplyAddress(conn)
 }
 
-func buildConnect(host string, port int) ([]byte, error) {
-	request := []byte{version, cmdConnect, 0x00}
-
-	if ip := net.ParseIP(host); ip != nil {
-		if v4 := ip.To4(); v4 != nil {
-			request = append(request, atypIPv4)
-			request = append(request, v4...)
-		} else {
-			request = append(request, atypIPv6)
-			request = append(request, ip.To16()...)
-		}
-	} else {
-		if len(host) > 255 {
-			return nil, fmt.Errorf("socksdial: host name %q is too long for SOCKS5", host)
-		}
-		request = append(request, atypDomain, byte(len(host)))
-		request = append(request, host...)
-	}
-
-	portBytes := make([]byte, 2)
-	binary.BigEndian.PutUint16(portBytes, uint16(port))
-	return append(request, portBytes...), nil
-}
-
-func readConnectReply(conn net.Conn) error {
-	header := make([]byte, 4)
+func readReplyAddress(conn net.Conn) (string, error) {
+	header := make([]byte, 3)
 	if _, err := io.ReadFull(conn, header); err != nil {
-		return fmt.Errorf("socksdial: read connect reply: %w", err)
+		return "", fmt.Errorf("socksdial: read reply: %w", err)
 	}
-	if header[0] != version {
-		return fmt.Errorf("socksdial: bad reply version %d", header[0])
+	if header[0] != version || header[2] != 0 {
+		return "", errors.New("socksdial: invalid reply header")
 	}
 	if header[1] != replySuccess {
-		return fmt.Errorf("%w: %s", ErrDestination, replyMessage(header[1]))
+		return "", fmt.Errorf("%w: %s", ErrDestination, replyMessage(header[1]))
 	}
 
-	// Consume the bound address so the stream starts at the payload.
-	switch header[3] {
-	case atypIPv4:
-		if _, err := io.ReadFull(conn, make([]byte, net.IPv4len+2)); err != nil {
-			return fmt.Errorf("socksdial: read bound address: %w", err)
-		}
-	case atypIPv6:
-		if _, err := io.ReadFull(conn, make([]byte, net.IPv6len+2)); err != nil {
-			return fmt.Errorf("socksdial: read bound address: %w", err)
-		}
-	case atypDomain:
-		length := make([]byte, 1)
-		if _, err := io.ReadFull(conn, length); err != nil {
-			return fmt.Errorf("socksdial: read bound name length: %w", err)
-		}
-		if _, err := io.ReadFull(conn, make([]byte, int(length[0])+2)); err != nil {
-			return fmt.Errorf("socksdial: read bound name: %w", err)
-		}
-	default:
-		return fmt.Errorf("socksdial: unknown address type %d in reply", header[3])
-	}
-	return nil
+	return socksudp.ReadAddress(conn)
 }
 
 // replyMessage translates a SOCKS5 reply code into something readable.

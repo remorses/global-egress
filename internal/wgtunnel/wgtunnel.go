@@ -92,7 +92,7 @@ func (t *Tunnel) Slot() catalog.Slot { return t.slot }
 // happen inside the tunnel and never leak to the host resolver.
 func (t *Tunnel) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	switch network {
-	case "tcp", "tcp4", "tcp6":
+	case "tcp", "tcp4", "tcp6", "udp", "udp4", "udp6":
 	default:
 		return nil, fmt.Errorf("wgtunnel: unsupported network %q", network)
 	}

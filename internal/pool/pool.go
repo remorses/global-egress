@@ -536,6 +536,17 @@ func (l *Lease) DialContext(ctx context.Context, network, address string) (net.C
 	return l.dialer.DialContext(ctx, network, address)
 }
 
+// Associate opens UDP at the leased SOCKS exit, without selecting another path.
+func (l *Lease) Associate(ctx context.Context) (net.Conn, error) {
+	dialer, ok := l.dialer.(interface {
+		Associate(context.Context) (net.Conn, error)
+	})
+	if !ok {
+		return nil, errors.New("pool: leased egress does not support UDP ASSOCIATE")
+	}
+	return dialer.Associate(ctx)
+}
+
 // Release returns the slot to the pool.
 func (l *Lease) Release() {
 	if l == nil || l.released {

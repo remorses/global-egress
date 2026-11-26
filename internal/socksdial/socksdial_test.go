@@ -7,6 +7,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/minpeter/global-egress/internal/socksudp"
 )
 
 // fakeProxy is a minimal SOCKS5 server that records what the dialer asked for.
@@ -223,7 +225,7 @@ func TestLongHostNameRejected(t *testing.T) {
 	for i := range long {
 		long[i] = 'a'
 	}
-	if _, err := buildConnect(string(long), 80); err == nil {
+	if _, err := socksudp.AppendAddress([]byte{version, cmdConnect, 0}, net.JoinHostPort(string(long), "80")); err == nil {
 		t.Fatal("expected an error for a host name longer than 255 bytes")
 	}
 }

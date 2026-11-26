@@ -175,9 +175,58 @@ curl -x http://egress.example.internal:3128 https://api.example.com/
 export HTTP_PROXY=http://egress.example.internal:3128
 export HTTPS_PROXY=http://egress.example.internal:3128
 
-# SOCKS5 works for anything TCP, not just HTTP.
+# SOCKS5 CONNECT works for TCP, not just HTTP.
 curl --socks5-hostname egress.example.internal:1080 https://api.example.com/
 ```
+
+### UDP associations
+
+SOCKS5 **UDP ASSOCIATE** requires a configured `access.password` and authenticated
+TCP control connection. One pool lease pins the exit and entry for the association.
+WireGuard sends UDP inside its userspace netstack. SOCKS-backed slots must accept
+upstream UDP ASSOCIATE. Refusal fails closed, without entry-exit or direct fallback.
+Local tests do not establish live provider UDP compatibility.
+
+The UDP source must match the TCP peer IP and requested port. Port zero pins the
+first valid sender's port. Closing TCP, service cancellation, or inactivity closes
+the association. `pool.relay_idle_timeout` applies, with a five-minute UDP default
+when set to zero. Each association allows 32 active destinations and bounded packet
+queues. Idle destinations expire. Packets over 65,507 bytes, fragments, and malformed
+headers are dropped. The SOCKS listener accepts at most 256 concurrent TCP clients.
+Pool client limits also count UDP associations.
+
+Destination guards apply to every packet. Names resolve inside WireGuard or at the
+selected SOCKS exit, never through a host-DNS fallback. UDP relay replies must contain
+IP literals. For an external SOCKS provider, a different public relay address is
+allowed. A private relay address is allowed only when it equals the connected proxy peer.
+
+Mullvad relay-SOCKS mode accepts provider-internal relay addresses from `BND.ADDR`.
+Those datagrams travel inside the entry WireGuard tunnel, not through a host UDP socket.
+External SOCKS mode instead connects to its configured provider and UDP relay from the
+host. It does not add a WireGuard tunnel or encrypt that SOCKS transport automatically.
+
+### Parent-owned service
+
+An installed binary can run as a child of the fleet daemon:
+
+```sh
+global-egress serve -config /path/to/private-config.toml \
+	-owner-stdin -ready-stdout -expected-socks5 127.0.0.1:1080
+```
+
+The parent holds stdin open. EOF stops the service, including after the parent is
+killed. `-ready-stdout` writes exactly `global-egress-ready\n` once all configured
+listeners bind. Logs stay on stderr. A bind failure writes no readiness marker.
+Readiness reports listener binding, not provider connectivity.
+
+**Owned mode** requires loopback IP listeners, a nonempty password, `require_auth`,
+`require_policy`, and a control token if the control API is enabled. Set
+`pool.max_active` to 1 or 2, a positive `new_tunnels_per_window` and
+`new_tunnel_window`, a positive `max_concurrent_conns`, and `ip_check_url = ""`.
+Configure one or two explicit WireGuard entries without automatic selection.
+In `wireguard` mode, the catalog must contain one or two WireGuard slots.
+`-expected-socks5` is required in owned mode and must exactly match `listen.socks5`.
+Outside owned mode, the flag is optional but still checks that match.
 
 ### Controlling the exit IP
 
@@ -638,7 +687,7 @@ MIT. See [LICENSE](LICENSE).
 
 ## Limitations
 
-- `CONNECT`/TCP only. No SOCKS5 UDP, so QUIC and HTTP/3 clients fall back to TCP.
+- HTTP supports TCP only. SOCKS5 UDP requires upstream UDP support and rejects fragments.
 - IP selection happens per **connection**. A client reusing one keep-alive
   connection keeps the same exit IP; make a new connection (or change `sess=`) to
   move.
@@ -648,7 +697,7 @@ MIT. See [LICENSE](LICENSE).
   the answer.
 - Measuring a whole large bundle takes hours, because handshakes must be paced to
   stay under the provider's per-key rate limit.
-- In `relay-socks` mode the destination is resolved at the exit relay, so a host
+- For SOCKS-backed slots the destination is resolved at the exit proxy, so a host
   name that resolves into private space cannot be caught locally. Literal private
   addresses are still refused before dialling.
 - Not an anonymity tool. The provider still sees the tunnel, and the service logs
