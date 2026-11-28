@@ -176,6 +176,7 @@ func runServeIO(ctx context.Context, args []string, input io.Reader, output io.W
 		DialTimeout:    cfg.Pool.DialTimeout,
 		DialAttempts:   cfg.Pool.DialAttempts,
 		IdleTimeout:    cfg.Pool.RelayIdleTimeout,
+		MaxClients:     socksClientLimit(cfg.Pool.MaxConcurrentConns),
 		Route:          proxy.NewRoute(*directFallback),
 		Notify:         telemetry.ExitFailed,
 	}
@@ -539,4 +540,13 @@ func poolOptionsFrom(cfg config.Config, logger *slog.Logger) pool.Options {
 		IPCheckConcurrency:      cfg.Pool.IPCheckConcurrency,
 		Logger:                  logger,
 	}
+}
+
+// socksClientLimit keeps the SOCKS5 handler cap above the pool's connection
+// limit, so a full pool refuses clients with a reply rather than dropping them.
+func socksClientLimit(maxConcurrentConns int) int {
+	if maxConcurrentConns <= 0 {
+		return 0
+	}
+	return maxConcurrentConns + proxy.ClientHeadroom
 }

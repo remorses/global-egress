@@ -201,6 +201,7 @@ func blockedExitError(err error) bool {
 		pool.ErrCapacity,
 		pool.ErrTunnelBudget,
 		pool.ErrBusy,
+		pool.ErrExitFull,
 		pool.ErrBatchFull,
 		pool.ErrSessionFull,
 		pool.ErrIdentityMismatch,

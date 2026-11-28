@@ -22,6 +22,7 @@ import (
 	"github.com/minpeter/global-egress/internal/netguard"
 	"github.com/minpeter/global-egress/internal/policy"
 	"github.com/minpeter/global-egress/internal/pool"
+	"github.com/minpeter/global-egress/internal/socksdial"
 )
 
 // Deps are the shared dependencies of both proxy listeners.
@@ -54,6 +55,12 @@ type Deps struct {
 	DialAttempts int
 	// IdleTimeout closes relayed connections after inactivity. Zero disables it.
 	IdleTimeout time.Duration
+	// MaxClients caps SOCKS5 connections served at once, handshakes included, so
+	// a flood cannot spawn unbounded goroutines. Keep it above the pool's
+	// connection limit: a client over this cap is closed without a SOCKS reply,
+	// while one over the pool limit gets a refusal it can report. Zero uses
+	// defaultMaxClients.
+	MaxClients int
 	// Route, when enabled, may latch the process onto the host internet after
 	// the VPN exit path fails. Nil keeps every failure fail-closed.
 	Route *Route
@@ -75,6 +82,9 @@ func (d *Deps) applyDefaults() {
 	if d.DialAttempts <= 0 {
 		d.DialAttempts = 3
 	}
+	if d.MaxClients <= 0 {
+		d.MaxClients = defaultMaxClients
+	}
 	if d.Direct.Guard == nil {
 		d.Direct.Guard = d.Guard
 	}
@@ -82,6 +92,14 @@ func (d *Deps) applyDefaults() {
 		d.notes = &exitNotes{}
 	}
 }
+
+// defaultMaxClients bounds SOCKS5 handlers when the operator sets no pool limit.
+const defaultMaxClients = 256
+
+// ClientHeadroom is how many SOCKS5 connections beyond the pool's connection
+// limit may be mid-handshake at once, so a full pool answers with a refusal
+// instead of dropping the client.
+const ClientHeadroom = 64
 
 // errUnauthorized signals a credential problem, which the two protocols report
 // differently.
@@ -97,6 +115,41 @@ func policyLogAttr(pol policy.Policy) slog.Attr {
 
 func errorTypeAttr(err error) slog.Attr {
 	return slog.String("error_type", fmt.Sprintf("%T", err))
+}
+
+// reasonAttr names why a connection was refused with a fixed label. Error
+// messages can carry destinations, and `error_type` alone cannot tell a full
+// exit from a dead one, because most sentinels share one type.
+func reasonAttr(err error) slog.Attr {
+	return slog.String("reason", failureReason(err))
+}
+
+func failureReason(err error) string {
+	reasons := []struct {
+		sentinel error
+		reason   string
+	}{
+		{pool.ErrExitFull, "exit_conn_limit"},
+		{pool.ErrBusy, "conn_limit"},
+		{pool.ErrNoCandidate, "no_candidate"},
+		{pool.ErrCapacity, "tunnel_capacity"},
+		{pool.ErrTunnelBudget, "tunnel_budget"},
+		{pool.ErrPolicy, "policy_limit"},
+		{pool.ErrBatchFull, "batch_full"},
+		{pool.ErrSessionFull, "session_full"},
+		{netguard.ErrPortDenied, "port_denied"},
+		{netguard.ErrDestinationDenied, "destination_denied"},
+		{socksdial.ErrDestination, "exit_refused"},
+		{pool.ErrExhausted, "exit_unavailable"},
+		{context.DeadlineExceeded, "timeout"},
+		{context.Canceled, "canceled"},
+	}
+	for _, item := range reasons {
+		if errors.Is(err, item.sentinel) {
+			return item.reason
+		}
+	}
+	return "dial_failed"
 }
 
 // checkClient enforces the client ACL.
@@ -197,6 +250,7 @@ func (d *Deps) connectUpstream(ctx context.Context, pol policy.Policy, host stri
 			d.Logger.Debug("egress attempt failed",
 				slog.String("slot", lease.Slot.ID),
 				slog.Int("attempt", attempt+1),
+				reasonAttr(err),
 				errorTypeAttr(err))
 		}
 	}
@@ -264,7 +318,8 @@ func replyCodeFor(err error) byte {
 	case errors.Is(err, pool.ErrPolicy):
 		return repNotAllowed
 	case errors.Is(err, pool.ErrNoCandidate), errors.Is(err, pool.ErrCapacity),
-		errors.Is(err, pool.ErrTunnelBudget), errors.Is(err, pool.ErrBusy):
+		errors.Is(err, pool.ErrTunnelBudget), errors.Is(err, pool.ErrBusy),
+		errors.Is(err, pool.ErrExitFull):
 		return repNotAllowed
 	case errors.Is(err, pool.ErrBatchFull), errors.Is(err, pool.ErrSessionFull):
 		return repGeneralFailure

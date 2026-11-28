@@ -31,6 +31,21 @@ import (
 // the first payload packet.
 const DefaultKeepalive = 25 * time.Second
 
+// resolveTTL is how long a name resolved inside the tunnel is reused. Relay
+// proxy names are stable. A lookup on every dial put one DNS query in each
+// connection, and under a burst of hundreds of connections those queries timed
+// out and took the entry down.
+const resolveTTL = 5 * time.Minute
+
+// resolveTimeout bounds one shared lookup, independent of the caller that
+// started it, so one cancelled request does not fail every request waiting on it.
+const resolveTimeout = 10 * time.Second
+
+// maxResolvedNames bounds the lookup cache. It holds every Mullvad relay proxy
+// name (about 530); in wireguard mode names come from clients, so the cache must
+// not grow with every name ever asked for.
+const maxResolvedNames = 1024
+
 // Tunnel is a live userspace WireGuard tunnel.
 type Tunnel struct {
 	slot catalog.Slot
@@ -38,6 +53,9 @@ type Tunnel struct {
 	net  *netstack.Net
 
 	closeOnce sync.Once
+
+	namesMu sync.Mutex
+	names   map[string]*resolution
 }
 
 // Open brings up a tunnel for the given slot. It does not wait for the
@@ -89,14 +107,132 @@ func (t *Tunnel) Slot() catalog.Slot { return t.slot }
 
 // DialContext opens a connection through the tunnel. Host names are resolved by
 // the resolvers configured for the slot (for Mullvad, 10.64.0.1), so lookups
-// happen inside the tunnel and never leak to the host resolver.
+// happen inside the tunnel and never leak to the host resolver. Answers are
+// reused for resolveTTL.
 func (t *Tunnel) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	switch network {
 	case "tcp", "tcp4", "tcp6", "udp", "udp4", "udp6":
 	default:
 		return nil, fmt.Errorf("wgtunnel: unsupported network %q", network)
 	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || host == "" {
+		return t.net.DialContext(ctx, network, address)
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return t.net.DialContext(ctx, network, address)
+	}
+	addrs, err := t.lookup(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	for i, addr := range addrs {
+		conn, err := t.dialOne(ctx, network, net.JoinHostPort(addr, port), len(addrs)-i)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+// dialOne gives one address its share of the caller's deadline, like netstack's
+// own name dialing, so a dead first address still leaves time for the next.
+func (t *Tunnel) dialOne(ctx context.Context, network, address string, remaining int) (net.Conn, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok || remaining <= 1 {
+		return t.net.DialContext(ctx, network, address)
+	}
+	ctx, cancel := context.WithDeadline(ctx, partialDeadline(time.Now(), deadline, remaining))
+	defer cancel()
 	return t.net.DialContext(ctx, network, address)
+}
+
+// minDialShare matches netstack's floor for one address's share of a deadline.
+const minDialShare = 2 * time.Second
+
+func partialDeadline(now, deadline time.Time, remaining int) time.Time {
+	left := deadline.Sub(now)
+	share := left / time.Duration(remaining)
+	if share < minDialShare {
+		share = min(left, minDialShare)
+	}
+	return now.Add(share)
+}
+
+// resolution is one shared lookup. ready closes when addrs or err is set.
+type resolution struct {
+	ready   chan struct{}
+	addrs   []string
+	err     error
+	expires time.Time
+}
+
+// lookup resolves host inside the tunnel. Concurrent callers share one query,
+// and a successful answer is reused until it expires. Failures are not kept.
+func (t *Tunnel) lookup(ctx context.Context, host string) ([]string, error) {
+	t.namesMu.Lock()
+	if t.names == nil {
+		t.names = make(map[string]*resolution)
+	}
+	entry := t.names[host]
+	if entry != nil {
+		select {
+		case <-entry.ready:
+			if entry.err != nil || !time.Now().Before(entry.expires) {
+				entry = nil
+			}
+		default:
+		}
+	}
+	if entry == nil {
+		if len(t.names) >= maxResolvedNames {
+			t.evictResolvedLocked()
+		}
+		entry = &resolution{ready: make(chan struct{})}
+		t.names[host] = entry
+		go t.resolve(host, entry)
+	}
+	t.namesMu.Unlock()
+
+	select {
+	case <-entry.ready:
+		return entry.addrs, entry.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// evictResolvedLocked drops finished lookups. Waiters keep their own pointer, and
+// lookups still in flight stay so their waiters keep sharing them.
+func (t *Tunnel) evictResolvedLocked() {
+	for host, entry := range t.names {
+		select {
+		case <-entry.ready:
+			delete(t.names, host)
+		default:
+		}
+	}
+}
+
+func (t *Tunnel) resolve(host string, entry *resolution) {
+	ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
+	defer cancel()
+	addrs, err := t.net.LookupContextHost(ctx, host)
+	if err == nil && len(addrs) == 0 {
+		err = fmt.Errorf("wgtunnel: no addresses for %s", host)
+	}
+	t.namesMu.Lock()
+	entry.addrs, entry.err, entry.expires = addrs, err, time.Now().Add(resolveTTL)
+	if err != nil && t.names[host] == entry {
+		delete(t.names, host)
+	}
+	t.namesMu.Unlock()
+	close(entry.ready)
 }
 
 // WaitHandshake blocks until the peer has completed a handshake or ctx is done.

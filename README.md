@@ -252,6 +252,23 @@ In `wireguard` mode, the catalog must contain one or two WireGuard slots.
 `-expected-socks5` is required in owned mode and must exactly match `listen.socks5`.
 Outside owned mode, the flag is optional but still checks that match.
 
+**Size the connection limits for whole devices.** A pinned `slot=` policy cannot
+move to another exit, so `max_conns_per_exit` only refuses. One booting iPhone
+held 120 to 180 flows at once: TCP connections plus one UDP ASSOCIATE per QUIC
+connection (about 30 after two minutes). With the stock 8, or with 64, its first
+requests got SOCKS reply 2:
+
+```toml
+[pool]
+max_conns_per_exit = 256     # per device pinned to the exit
+max_concurrent_conns = 512   # 256 per device the host runs
+```
+
+With a positive `max_concurrent_conns`, the SOCKS5 listener serves that many plus
+`64` connections at once (otherwise 256), so a full pool answers with a refusal
+instead of dropping the client. Every connect refusal logs a fixed `reason`, such
+as `exit_conn_limit` or `conn_limit`.
+
 ### Controlling the exit IP
 
 The selection policy travels in the **proxy username**, which every HTTP and

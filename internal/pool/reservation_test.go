@@ -40,7 +40,7 @@ func TestAcquireReservesConnectionCapacityBeforeDial(t *testing.T) {
 		{
 			name:    "per-exit limit",
 			options: Options{MaxConnsPerExit: 1, DialAttempts: 1},
-			wantErr: ErrNoCandidate,
+			wantErr: ErrExitFull,
 		},
 	}
 	for _, tt := range tests {

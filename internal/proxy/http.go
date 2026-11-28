@@ -126,6 +126,7 @@ func (s *HTTPServer) handleConnect(w http.ResponseWriter, r *http.Request, pol p
 			pol, lease, requestResult(err), pool.TimeoutPhaseAcquire, time.Since(started))
 		log.Warn("connect failed",
 			policyLogAttr(pol),
+			reasonAttr(err),
 			errorTypeAttr(err))
 		http.Error(w, "CONNECT failed", statusCodeFor(err))
 		return
@@ -243,7 +244,7 @@ func (s *HTTPServer) handleForward(w http.ResponseWriter, r *http.Request, pol p
 			if !exitPathError(err, nil) || !s.deps.useDirectAfter("tcp") {
 				s.deps.observeRequestPhase(
 					pol, nil, requestResult(err), pool.TimeoutPhaseAcquire, time.Since(started))
-				log.Warn("acquire failed", policyLogAttr(pol), errorTypeAttr(err))
+				log.Warn("acquire failed", policyLogAttr(pol), reasonAttr(err), errorTypeAttr(err))
 				http.Error(w, "egress unavailable", statusCodeFor(err))
 				return
 			}
@@ -515,7 +516,7 @@ func statusCodeFor(err error) int {
 	case errors.Is(err, pool.ErrNoCandidate):
 		// The request was understood but no egress matches the policy.
 		return http.StatusConflict
-	case errors.Is(err, pool.ErrBusy), errors.Is(err, pool.ErrSessionFull):
+	case errors.Is(err, pool.ErrBusy), errors.Is(err, pool.ErrExitFull), errors.Is(err, pool.ErrSessionFull):
 		// Purely load; a client may retry immediately.
 		return http.StatusServiceUnavailable
 	case errors.Is(err, pool.ErrCapacity), errors.Is(err, pool.ErrTunnelBudget):

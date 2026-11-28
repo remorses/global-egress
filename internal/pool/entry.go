@@ -219,6 +219,12 @@ func (p *Pool) noteEntryFailure(entryID string, err error) bool {
 	if entry == nil {
 		return false
 	}
+	// Dials that were in flight when the entry went out fail together once its
+	// tunnel closes. Counting them doubled the backoff per dial: one burst took
+	// the only entry from 30 s to 10 min within milliseconds.
+	if time.Now().Before(entry.disabledUntil) {
+		return false
+	}
 
 	entry.failures++
 	entry.lastError = redactedError(err)

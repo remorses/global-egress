@@ -34,6 +34,10 @@ policy. Largest and most concurrent package here (~5000 lines incl. tests).
   `entryFailureThreshold` (3) consecutive failures disable the entry with
   exponential backoff (capped at 10m) and drop its tunnel so the next use
   re-handshakes. Without this, a dead entry disables the catalogue exit by exit.
+  Failures while the entry is already out do not count: closing the tunnel fails
+  every dial in flight, and counting them took one entry to 10m in milliseconds.
+  Relay names are resolved once per tunnel (`wgtunnel` lookup cache); a DNS query
+  per dial timed out under bursts and tripped this breaker.
 - The new-tunnel budget gates every tunnel *opening* — WireGuard slots
   (`ensureOpen`), entries (`ensureEntryOpen`), and probes (`probeDialer`) all call
   `reserveTunnelOpenLocked`, and `commitTunnelOpen` charges it before dialling

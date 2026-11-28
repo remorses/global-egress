@@ -44,6 +44,11 @@ only do wire format.
 
 - Logs carry `error_type` (`%T`) and `policy` via `pol.LogString()`, never client
   addresses, destinations or excluded IPs. HTTP error bodies stay generic.
+- Refusals also log `reason` (`failureReason`, a fixed label per sentinel). Most
+  sentinels share the type `*errors.errorString`, so `error_type` alone cannot tell
+  a full exit from a dead one. A new sentinel needs a label there too.
+- The SOCKS5 handler cap (`Deps.MaxClients`) must stay above the pool's connection
+  limit (`serve.go` adds `ClientHeadroom`); above it a client is closed with no reply.
 - Relay copy buffers come from `relayBuffers` (`sync.Pool`, 32 KiB); a busy proxy
   would otherwise churn 64 KiB per connection.
 - Half-close is signalled through `closeWriter` (netstack conns implement it),

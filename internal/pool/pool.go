@@ -40,6 +40,10 @@ var (
 	// ErrBusy means the concurrent-connection limit is reached. Unlike the other
 	// failures this one is purely about load and clears as connections finish.
 	ErrBusy = errors.New("pool: too many concurrent connections")
+	// ErrExitFull means a slot matched the policy but already carries
+	// MaxConnsPerExit connections. Like ErrBusy it clears as connections finish;
+	// kept apart from ErrNoCandidate so an operator can tell load from a bad policy.
+	ErrExitFull = errors.New("pool: matching exits are at their connection limit")
 	// ErrBatchFull means the active unique-IP batch limit has been reached.
 	ErrBatchFull = errors.New("pool: active unique-IP batch limit reached")
 	// ErrPolicy means a client policy exceeds a server-configured safety bound.
@@ -772,6 +776,11 @@ func (p *Pool) pick(
 			}
 			return state, false, reservation, nil
 		}
+		for _, id := range p.order {
+			if state := p.slots[id]; p.exitFullLocked(state) && p.matchesLocked(state, pol, target, now) {
+				return nil, false, nil, ErrExitFull
+			}
+		}
 		return nil, false, nil, ErrNoCandidate
 	}
 
@@ -809,6 +818,19 @@ func (p *Pool) pick(
 
 // eligibleLocked applies every filter that can be evaluated without I/O.
 func (p *Pool) eligibleLocked(state *slotState, pol policy.Policy, target string, now time.Time) bool {
+	return p.matchesLocked(state, pol, target, now) && !p.exitFullLocked(state)
+}
+
+// exitFullLocked reports that a slot already carries MaxConnsPerExit
+// connections. Such an exit is not a candidate even if it is the best match,
+// which spreads load across exits.
+func (p *Pool) exitFullLocked(state *slotState) bool {
+	return state != nil && p.opts.MaxConnsPerExit > 0 &&
+		state.leases+state.pendingLeases >= p.opts.MaxConnsPerExit
+}
+
+// matchesLocked is eligibleLocked without the per-exit connection limit.
+func (p *Pool) matchesLocked(state *slotState, pol policy.Policy, target string, now time.Time) bool {
 	if state == nil {
 		return false
 	}
@@ -831,12 +853,6 @@ func (p *Pool) eligibleLocked(state *slotState, pol policy.Policy, target string
 		return false
 	}
 	if p.ipCoolingDownLocked(target, state.publicIP, now) {
-		return false
-	}
-	// Spread load: an exit already at its connection limit is not a candidate,
-	// even if it is otherwise the best match.
-	if p.opts.MaxConnsPerExit > 0 &&
-		state.leases+state.pendingLeases >= p.opts.MaxConnsPerExit {
 		return false
 	}
 	requiresFreshIP := pol.UniqueBatch != "" || len(pol.ExcludeIPs) > 0

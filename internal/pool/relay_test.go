@@ -481,8 +481,8 @@ func TestPerExitConnectionLimitSpreadsLoad(t *testing.T) {
 	}
 
 	// With the country pinned to the saturated exit there is nothing left to pick.
-	if _, err := p.Acquire(context.Background(), policy.Policy{Countries: []string{"jp"}}, "example.com"); !errors.Is(err, ErrNoCandidate) {
-		t.Errorf("error = %v, want ErrNoCandidate once the only jp exit is saturated", err)
+	if _, err := p.Acquire(context.Background(), policy.Policy{Countries: []string{"jp"}}, "example.com"); !errors.Is(err, ErrExitFull) {
+		t.Errorf("error = %v, want ErrExitFull once the only jp exit is saturated", err)
 	}
 }
 
@@ -545,6 +545,21 @@ func TestEntryFailuresTakeTheEntryOutOfRotation(t *testing.T) {
 	}
 	if remaining != 1 {
 		t.Errorf("ordered entries = %d, want 1 after disabling one of two", remaining)
+	}
+
+	// Dials that were in flight fail together once the tunnel closes. They must
+	// not double the backoff once per dial.
+	p.mu.Lock()
+	until := entry.disabledUntil
+	p.mu.Unlock()
+	for range 10 {
+		p.noteEntryFailure(entry.spec.ID, failure)
+	}
+	p.mu.Lock()
+	escalated := entry.disabledUntil.After(until)
+	p.mu.Unlock()
+	if escalated {
+		t.Error("failures during the backoff escalated it")
 	}
 }
 

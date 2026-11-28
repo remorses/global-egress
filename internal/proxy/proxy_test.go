@@ -311,6 +311,29 @@ func TestErrorTypeAttributeRedactsNetworkDetails(t *testing.T) {
 	}
 }
 
+func TestReasonAttributeNamesTheRefusalWithoutNetworkDetails(t *testing.T) {
+	guard, err := netguard.New(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("proxy: dial target via x: %w", pool.ErrExitFull), "exit_conn_limit"},
+		{pool.ErrNoCandidate, "no_candidate"},
+		{guard.CheckHost("10.1.2.3"), "destination_denied"},
+		{fmt.Errorf("%w: %w", pool.ErrExhausted, context.DeadlineExceeded), "exit_unavailable"},
+		{errors.New("dial 203.0.113.9:443: refused"), "dial_failed"},
+	}
+	for _, tc := range cases {
+		got := reasonAttr(tc.err).Value.String()
+		if got != tc.want {
+			t.Errorf("reason for %v = %q, want %q", tc.err, got, tc.want)
+		}
+	}
+}
+
 func TestRequirePolicyRejectsDirectivelessRequests(t *testing.T) {
 	// The directives ride in the proxy username. Clients that drop the credentials
 	// when the password is empty still get a working response from an arbitrary

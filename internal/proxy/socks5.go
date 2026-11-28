@@ -55,7 +55,7 @@ type SOCKS5Server struct {
 // NewSOCKS5 builds a SOCKS5 server.
 func NewSOCKS5(deps Deps) *SOCKS5Server {
 	deps.applyDefaults()
-	return &SOCKS5Server{deps: &deps, clients: make(chan struct{}, 256)}
+	return &SOCKS5Server{deps: &deps, clients: make(chan struct{}, deps.MaxClients)}
 }
 
 // Serve accepts connections until the listener is closed.
@@ -88,6 +88,8 @@ func (s *SOCKS5Server) Serve(ctx context.Context, listener net.Listener) error {
 				s.handle(ctx, conn)
 			}()
 		default:
+			s.deps.Logger.Warn("client dropped: SOCKS5 client limit reached",
+				slog.String("proto", "socks5"), slog.Int("max_clients", cap(s.clients)))
 			_ = conn.Close()
 		}
 	}
@@ -138,6 +140,7 @@ func (s *SOCKS5Server) handle(ctx context.Context, client net.Conn) {
 			pol, lease, requestResult(err), pool.TimeoutPhaseAcquire, time.Since(started))
 		log.Warn("connect failed",
 			policyLogAttr(pol),
+			reasonAttr(err),
 			errorTypeAttr(err))
 		_ = writeReply(client, replyCodeFor(err), nil)
 		return

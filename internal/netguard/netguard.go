@@ -7,6 +7,7 @@
 package netguard
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -32,6 +33,15 @@ var DefaultDeniedCIDRs = []string{
 	"fe80::/10",          // link-local
 	"ff00::/8",           // multicast
 }
+
+// Errors returned by the checks. Their messages name the destination, so logs
+// must report only which sentinel matched.
+var (
+	// ErrPortDenied means the destination port is invalid or not allowlisted.
+	ErrPortDenied = errors.New("netguard: port not allowed")
+	// ErrDestinationDenied means the destination host or address is refused.
+	ErrDestinationDenied = errors.New("netguard: destination not allowed")
+)
 
 // Guard evaluates destination addresses and ports.
 type Guard struct {
@@ -69,10 +79,10 @@ func New(deniedCIDRs []string, allowedPorts []int) (*Guard, error) {
 // CheckPort reports whether the destination port is permitted.
 func (g *Guard) CheckPort(port int) error {
 	if port < 1 || port > 65535 {
-		return fmt.Errorf("netguard: invalid port %d", port)
+		return fmt.Errorf("%w: invalid port %d", ErrPortDenied, port)
 	}
 	if g.allowedPort != nil && !g.allowedPort[port] {
-		return fmt.Errorf("netguard: port %d is not allowed", port)
+		return fmt.Errorf("%w: port %d", ErrPortDenied, port)
 	}
 	return nil
 }
@@ -80,7 +90,7 @@ func (g *Guard) CheckPort(port int) error {
 // CheckAddr reports whether a resolved destination address is permitted.
 func (g *Guard) CheckAddr(addr netip.Addr) error {
 	if !addr.IsValid() {
-		return fmt.Errorf("netguard: invalid address")
+		return fmt.Errorf("%w: invalid address", ErrDestinationDenied)
 	}
 	// Compare v4-in-v6 forms against v4 prefixes too.
 	candidate := addr.Unmap()
@@ -89,7 +99,7 @@ func (g *Guard) CheckAddr(addr netip.Addr) error {
 			continue
 		}
 		if prefix.Contains(candidate) {
-			return fmt.Errorf("netguard: destination %s is in denied range %s", candidate, prefix)
+			return fmt.Errorf("%w: %s is in denied range %s", ErrDestinationDenied, candidate, prefix)
 		}
 	}
 	return nil
@@ -103,10 +113,10 @@ func (g *Guard) CheckHost(host string) error {
 		return g.CheckAddr(addr)
 	}
 	if host == "" {
-		return fmt.Errorf("netguard: empty destination host")
+		return fmt.Errorf("%w: empty destination host", ErrDestinationDenied)
 	}
 	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
-		return fmt.Errorf("netguard: destination %q is not allowed", host)
+		return fmt.Errorf("%w: %q", ErrDestinationDenied, host)
 	}
 	return nil
 }

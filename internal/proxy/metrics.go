@@ -57,7 +57,7 @@ func requestResult(err error) pool.RequestResult {
 		return pool.RequestSuccess
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return pool.RequestTimeout
-	case errors.Is(err, pool.ErrBusy), errors.Is(err, pool.ErrTunnelBudget):
+	case errors.Is(err, pool.ErrBusy), errors.Is(err, pool.ErrExitFull), errors.Is(err, pool.ErrTunnelBudget):
 		return pool.RequestBusy
 	case errors.Is(err, pool.ErrNoCandidate), errors.Is(err, pool.ErrExhausted):
 		return pool.RequestNoCandidate
